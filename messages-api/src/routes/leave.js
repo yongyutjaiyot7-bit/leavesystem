@@ -1,8 +1,9 @@
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
-const { authenticate, authorize } = require('../middleware/auth');
+const { authenticate, authorize, authorizeOrPerm } = require('../middleware/auth');
 const { upload, UPLOAD_DIR } = require('../middleware/upload');
+const notifier = require('../utils/notifier');
 
 module.exports = function (db) {
   const router = express.Router();
@@ -13,24 +14,96 @@ module.exports = function (db) {
     return `${prefix}${String(Math.floor(Math.random() * 9000) + 1000)}`;
   }
 
-  const WORK_HOURS = 8; // hours per work day
+  // Reference working Saturday for monthly employees (alternate Saturdays)
+  // 2026-01-03 is assumed to be a working Saturday — adjust if needed
+  const WORKING_SAT_REF = new Date('2026-01-03T00:00:00');
 
-  function calcDays(start, end) {
-    return Math.floor((new Date(end) - new Date(start)) / 86400000) + 1;
+  function isWorkingSaturday(d) {
+    const pad = n => String(n).padStart(2,'0');
+    const dateStr = `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+    // ตรวจ DB ก่อน — override pattern
+    try {
+      const row = db.prepare('SELECT type FROM work_schedule WHERE date=?').get(dateStr);
+      if (row) return row.type === 'working_sat';
+    } catch(e) {}
+    // fallback: alternating pattern
+    const ref = new Date(WORKING_SAT_REF.getFullYear(), WORKING_SAT_REF.getMonth(), WORKING_SAT_REF.getDate());
+    const target = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    const diffDays = Math.round((target - ref) / 86400000);
+    return diffDays % 14 === 0;
   }
 
-  // Hours from full datetime strings (e.g. "2026-06-22T13:00")
-  function calcHours(startDt, endDt) {
-    return (new Date(endDt) - new Date(startDt)) / 3600000;
+  // Returns max work hours for a given date based on employee type
+  function getWorkHoursForDay(dateStr, empType, probStartStr) {
+    const d = new Date(dateStr + 'T12:00:00');
+    const dow = d.getDay(); // 0=Sun, 1=Mon … 6=Sat
+    if (dow === 0) return 0; // อาทิตย์ไม่ทำงาน
+    // วันหยุดประเพณีบริษัท
+    try {
+      const hol = db.prepare('SELECT id FROM company_holidays WHERE date=?').get(dateStr);
+      if (hol) return 0;
+    } catch(e) {}
+
+    if (empType === 'daily') {
+      // รายวัน: จ-พฤ 9:00-18:00 หักพัก 1h = 8h, ศ-ส 8:00-17:00 หักพัก 1h = 8h
+      return 8;
+    }
+
+    if (empType === 'housekeeping') {
+      const passedProbation = probStartStr
+        ? (new Date(dateStr + 'T00:00:00') - new Date(probStartStr + 'T00:00:00')) / 86400000 >= 120
+        : false;
+      if (passedProbation) {
+        // แม่บ้านประจำ: จ-ศ 7:00-17:00 = 9h, ส = 3h
+        if (dow <= 5) return 9;
+        return 3;
+      } else {
+        // แม่บ้านทดลองงาน: จ-ส 7:00-16:00 = 8h (ทุกวัน)
+        return 8;
+      }
+    }
+
+    // monthly: จ-พฤ 8:00-18:00 หักพัก 1h = 9h, ศ 8:00-17:00 หักพัก 1h = 8h, ส 8:00-12:00 ไม่ทับพัก = 4h
+    if (dow <= 4) return 9;
+    if (dow === 5) return 8;
+    return isWorkingSaturday(d) ? 4 : 0;
   }
 
-  // Convert hours → fractional days, rounded to nearest 0.5
-  function hoursToDays(h) {
-    const raw = h / WORK_HOURS;
-    return Math.max(0.5, Math.round(raw * 2) / 2);
+  // Calculate leave hours and days based on employee type
+  // For single-day: actual time range capped at max work hours for that day
+  // For multi-day: sum full work hours per day in range
+  function calcLeaveResult(startDate, endDate, startDt, endDt, empType, probStart) {
+    const start = new Date(startDate + 'T00:00:00');
+    const end   = new Date(endDate + 'T00:00:00');
+    let totalHours = 0;
+    let totalDays  = 0;
+
+    const cur = new Date(start);
+    while (cur <= end) {
+      const pad = n => String(n).padStart(2, '0');
+      const dateStr = `${cur.getFullYear()}-${pad(cur.getMonth()+1)}-${pad(cur.getDate())}`;
+      const maxH = getWorkHoursForDay(dateStr, empType, probStart);
+
+      if (maxH > 0) {
+        if (startDate === endDate) {
+          // ลาวันเดียว: ใช้เวลาจริง
+          const actualH = (new Date(endDt) - new Date(startDt)) / 3600000;
+          const h = Math.min(Math.max(0, actualH), maxH);
+          totalHours += h;
+          totalDays  += Math.max(0.5, Math.round((h / maxH) * 2) / 2);
+        } else {
+          // หลายวัน: นับเต็มวันทำงานต่อวัน
+          totalHours += maxH;
+          totalDays  += maxH < 5 ? 0.5 : 1; // เสาร์ 4h หรือ 3h = 0.5 วัน
+        }
+      }
+      cur.setDate(cur.getDate() + 1);
+    }
+
+    return { hours: totalHours, days: Math.max(0.5, totalDays) };
   }
 
-  // Format days for display (1 → "1 วัน", 0.5 → "4 ชั่วโมง", 4 → "4 ชั่วโมง" if < 1 day)
+  // Format days for display
   function fmtDays(days, hours) {
     if (days >= 1) return `${days} วัน`;
     const h = Math.round(hours * 10) / 10;
@@ -57,19 +130,24 @@ module.exports = function (db) {
 
   // GET /api/leave/approvers — รายชื่อผู้อนุมัติแต่ละระดับ (2 ระดับ)
   router.get('/approvers', authenticate, (req, res) => {
-    const level1 = db.prepare(`SELECT id, employee_id, name, department, division, unit FROM users WHERE role IN ('unit_head','department_head') ORDER BY name`).all();
-    const level2 = db.prepare(`SELECT id, employee_id, name, department, division, unit FROM users WHERE role IN ('division_manager','hr_admin') ORDER BY name`).all();
+    const level1 = db.prepare(`SELECT id, employee_id, name, department, division, unit FROM users WHERE role IN ('unit_head','department_head','division_manager','hr_admin') ORDER BY name`).all();
+    const level2 = db.prepare(`SELECT id, employee_id, name, department, division, unit FROM users WHERE role IN ('department_head','division_manager','hr_admin') ORDER BY name`).all();
     res.json({ level1, level2 });
   });
 
   // GET /api/leave/balance
   router.get('/balance', authenticate, (req, res) => {
     const year = parseInt(req.query.year) || new Date().getFullYear();
+    // ดึงทุกประเภทลา LEFT JOIN balance เพื่อให้แสดงแม้ยังไม่มี record
     const rows = db.prepare(`
-      SELECT lb.*, lt.name as leave_type_name
-      FROM leave_balances lb
-      JOIN leave_types lt ON lt.id = lb.leave_type_id
-      WHERE lb.employee_id = ? AND lb.year = ?
+      SELECT lt.id as leave_type_id, lt.name as leave_type_name, lt.max_days_per_year as total_days,
+             COALESCE(lb.used_days, 0) as used_days,
+             COALESCE(lb.id, NULL) as id, lb.year
+      FROM leave_types lt
+      LEFT JOIN leave_balances lb ON lb.leave_type_id = lt.id
+        AND lb.employee_id = ? AND lb.year = ?
+      WHERE lt.max_days_per_year > 0
+      ORDER BY lt.code, lt.name
     `).all(req.user.id, year);
     res.json(rows);
   });
@@ -82,15 +160,42 @@ module.exports = function (db) {
       return res.status(400).json({ message: 'กรุณากรอกข้อมูลให้ครบ' });
     }
 
+    // ตรวจสอบการลาย้อนหลัง — อนุโลมเฉพาะลาป่วย
+    const todayMidnight = new Date(); todayMidnight.setHours(0,0,0,0);
+    const startDateObj  = new Date(start_date + 'T00:00:00');
+    const isBackdated   = startDateObj < todayMidnight;
+    if (isBackdated) {
+      const sickType = db.prepare("SELECT id FROM leave_types WHERE name = 'ลาป่วย'").get();
+      if (!sickType || parseInt(leave_type_id) !== sickType.id) {
+        (req.files || []).forEach(f => fs.unlink(f.path, () => {}));
+        return res.status(400).json({ message: 'การลาย้อนหลังอนุโลมเฉพาะ "ลาป่วย" เท่านั้น ประเภทการลาอื่นๆ กรุณาติดต่อ HR Admin' });
+      }
+    }
+
+    // ตรวจสอบเงื่อนไข "ลาเกิน N วัน ต้องแนบเอกสาร"
+    const leaveTypeMeta = db.prepare('SELECT * FROM leave_types WHERE id = ?').get(leave_type_id);
+    const overLimit = leaveTypeMeta?.requires_doc_over_days || 0;
+    // (days จะถูกคำนวณด้านล่าง ณ จุดนี้ใช้ค่าคร่าวๆ จากวันที่)
+    // ตรวจสอบหลังคำนวณ days จริง — ดำเนินการด้านล่างแทน
+
+    // ดึงประเภทพนักงานสำหรับคำนวณชั่วโมงทำงาน
+    const userInfo  = db.prepare('SELECT employee_type, probation_start_date FROM users WHERE id = ?').get(req.user.id);
+    const empType   = userInfo?.employee_type || 'monthly';
+    const probStart = userInfo?.probation_start_date || null;
+
     // Use full datetime if provided (supports partial-day leave); fallback to date-only (whole day)
     const startDt = start_datetime || `${start_date}T09:00`;
     const endDt   = end_datetime   || `${end_date}T17:00`;
-    const hours = calcHours(startDt, endDt);
+    const { hours, days } = calcLeaveResult(start_date, end_date, startDt, endDt, empType, probStart);
     if (hours <= 0) {
       (req.files || []).forEach(f => fs.unlink(f.path, () => {}));
-      return res.status(400).json({ message: 'วันที่/เวลาไม่ถูกต้อง' });
+      return res.status(400).json({ message: 'วันที่/เวลาไม่ถูกต้อง หรือไม่มีวันทำงานในช่วงที่เลือก' });
     }
-    const days = hoursToDays(hours); // fractional days (e.g. 0.5 for 4h, 1 for 8h+)
+
+    // ตรวจสอบ requires_doc_over_days หลังคำนวณ days จริงแล้ว
+    if (overLimit > 0 && days >= overLimit && (!req.files || req.files.length === 0)) {
+      return res.status(400).json({ message: `การลา ${leaveTypeMeta?.name || ''} เกิน ${overLimit} วัน กรุณาแนบเอกสารประกอบการลา` });
+    }
 
     const year = new Date(start_date).getFullYear();
     const balance = db.prepare(`
@@ -113,9 +218,9 @@ module.exports = function (db) {
 
     const request_no = generateRequestNo();
     const result = db.prepare(`
-      INSERT INTO leave_requests (request_no, employee_id, leave_type_id, start_date, end_date, start_datetime, end_datetime, days, hours, reason)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(request_no, req.user.id, leave_type_id, start_date, end_date, startDt, endDt, days, hours, reason);
+      INSERT INTO leave_requests (request_no, employee_id, leave_type_id, start_date, end_date, start_datetime, end_datetime, days, hours, reason, is_backdated)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(request_no, req.user.id, leave_type_id, start_date, end_date, startDt, endDt, days, hours, reason, isBackdated ? 1 : 0);
     const leaveId = result.lastInsertRowid;
 
     const insApproval = db.prepare('INSERT INTO approvals (leave_request_id, level, approver_id) VALUES (?, ?, ?)');
@@ -130,6 +235,21 @@ module.exports = function (db) {
     (req.files || []).forEach(f => insFile.run(leaveId, f.filename, f.originalname, f.mimetype, f.size));
 
     res.status(201).json({ message: 'ยื่นคำขอลาสำเร็จ', request_no, leave_request_id: leaveId, days, hours, attachments: (req.files||[]).length });
+
+    // แจ้งเตือนผู้อนุมัติระดับ 1 (fire-and-forget)
+    try {
+      const approver1 = db.prepare('SELECT name, email FROM users WHERE id = ?').get(parseInt(approver1_id));
+      if (approver1) {
+        notifier.notifyApproverNewRequest({
+          approverEmail: approver1.email,
+          approverName:  approver1.name,
+          employeeName:  req.user.name,
+          leaveType:     leaveTypeMeta?.name || '',
+          startDate: start_date, endDate: end_date, days, hours, reason,
+          requestNo: request_no,
+        }).catch(e => console.error('[NOTIFY submit]', e.message));
+      }
+    } catch(e) { console.error('[NOTIFY submit]', e.message); }
   });
 
   // POST /api/leave/request/:id/attachments — เพิ่มไฟล์แนบภายหลัง
@@ -197,7 +317,7 @@ module.exports = function (db) {
   });
 
   // GET /api/leave/pending
-  router.get('/pending', authenticate, authorize('unit_head', 'department_head', 'division_manager', 'hr_admin'), (req, res) => {
+  router.get('/pending', authenticate, authorizeOrPerm(db, 'can_view_all_requests', 'unit_head', 'department_head', 'division_manager', 'hr_admin'), (req, res) => {
     // Query by approver_id directly so a user assigned as level-1 approver (even if their role is dept_head)
     // will still see the request — role-based level assumption breaks when the same user covers multiple levels.
     let rows;
@@ -235,7 +355,7 @@ module.exports = function (db) {
   });
 
   // POST /api/leave/approve/:approvalId
-  router.post('/approve/:approvalId', authenticate, authorize('unit_head', 'department_head', 'division_manager', 'hr_admin'), (req, res) => {
+  router.post('/approve/:approvalId', authenticate, authorizeOrPerm(db, 'can_view_all_requests', 'unit_head', 'department_head', 'division_manager', 'hr_admin'), (req, res) => {
     const { action, comment } = req.body;
     if (!['approve', 'reject'].includes(action)) {
       return res.status(400).json({ message: 'action ต้องเป็น approve หรือ reject' });
@@ -317,6 +437,46 @@ module.exports = function (db) {
       }
 
       res.json({ message: action === 'approve' ? 'อนุมัติสำเร็จ' : 'ปฏิเสธสำเร็จ' });
+
+      // แจ้งเตือน (fire-and-forget)
+      try {
+        const emp  = db.prepare('SELECT name, email FROM users WHERE id = ?').get(lr.employee_id);
+        const lt2  = db.prepare('SELECT name FROM leave_types WHERE id = ?').get(lr.leave_type_id);
+        const ltName = lt2?.name || '';
+        if (action === 'reject') {
+          // แจ้งพนักงานว่าถูกปฏิเสธ
+          if (emp) notifier.notifyEmployeeApprovalResult({
+            employeeEmail: emp.email, employeeName: emp.name,
+            approverName: req.user.name, action: 'reject',
+            leaveType: ltName, startDate: lr.start_date, endDate: lr.end_date,
+            days: lr.days, hours: lr.hours, comment: comment || '',
+            requestNo: lr.request_no,
+          }).catch(e => console.error('[NOTIFY reject]', e.message));
+        } else {
+          // ดึงสถานะใหม่จาก DB
+          const updatedLr = db.prepare('SELECT status FROM leave_requests WHERE id = ?').get(lr.id);
+          if (updatedLr?.status === 'approved') {
+            // อนุมัติครบแล้ว → แจ้งพนักงาน
+            if (emp) notifier.notifyEmployeeApprovalResult({
+              employeeEmail: emp.email, employeeName: emp.name,
+              approverName: req.user.name, action: 'approve',
+              leaveType: ltName, startDate: lr.start_date, endDate: lr.end_date,
+              days: lr.days, hours: lr.hours, comment: comment || '',
+              requestNo: lr.request_no,
+            }).catch(e => console.error('[NOTIFY approve]', e.message));
+          } else if (updatedLr?.status === 'approved_l1') {
+            // ผ่านระดับ 1 → แจ้งผู้อนุมัติระดับ 2
+            const ap2 = db.prepare('SELECT u.name, u.email FROM approvals a JOIN users u ON u.id=a.approver_id WHERE a.leave_request_id=? AND a.level=2').get(lr.id);
+            if (ap2) notifier.notifyApproverLevel2({
+              approverEmail: ap2.email, approverName: ap2.name,
+              employeeName: emp?.name || '', leaveType: ltName,
+              startDate: lr.start_date, endDate: lr.end_date,
+              days: lr.days, hours: lr.hours, reason: lr.reason,
+              requestNo: lr.request_no,
+            }).catch(e => console.error('[NOTIFY level2]', e.message));
+          }
+        }
+      } catch(e) { console.error('[NOTIFY approve]', e.message); }
     } catch (e) {
       console.error('approve error:', e);
       res.status(500).json({ message: 'เกิดข้อผิดพลาด: ' + e.message });
@@ -324,7 +484,7 @@ module.exports = function (db) {
   });
 
   // GET /api/leave/history
-  router.get('/history', authenticate, authorize('unit_head', 'department_head', 'division_manager', 'hr_admin'), (req, res) => {
+  router.get('/history', authenticate, authorizeOrPerm(db, 'can_view_all_requests', 'unit_head', 'department_head', 'division_manager', 'hr_admin'), (req, res) => {
     const rows = db.prepare(`
       SELECT lr.request_no, lr.start_date, lr.end_date, lr.days, lr.reason, lr.status as lr_status,
         lt.name as leave_type_name,
@@ -387,7 +547,7 @@ module.exports = function (db) {
   });
 
   // GET /api/leave/report
-  router.get('/report', authenticate, authorize('department_head', 'division_manager', 'hr_admin'), (req, res) => {
+  router.get('/report', authenticate, authorizeOrPerm(db, 'can_view_report', 'department_head', 'division_manager', 'hr_admin'), (req, res) => {
     const { department, year } = req.query;
     const y = year && !isNaN(parseInt(year)) ? String(parseInt(year)) : null;
     let sql = `
@@ -403,6 +563,24 @@ module.exports = function (db) {
     if (department) { sql += ' AND u.department = ?'; params.push(department); }
     sql += ' ORDER BY lr.created_at DESC';
     res.json(db.prepare(sql).all(...params));
+  });
+
+  // GET /api/leave/company-holidays?year=YYYY — วันหยุดประเพณีบริษัท (ทุกคนเข้าได้)
+  router.get('/company-holidays', authenticate, (req, res) => {
+    const year = req.query.year || new Date().getFullYear();
+    try {
+      const rows = db.prepare('SELECT date, name FROM company_holidays WHERE date LIKE ? ORDER BY date').all(`${year}%`);
+      res.json(rows);
+    } catch(e) { res.json([]); }
+  });
+
+  // GET /api/leave/work-schedule?year=YYYY — ข้อมูลวันทำงาน/หยุดสำหรับปฏิทิน (ทุกคนเข้าได้)
+  router.get('/work-schedule', authenticate, (req, res) => {
+    const year = req.query.year || new Date().getFullYear();
+    try {
+      const rows = db.prepare('SELECT date, type, note FROM work_schedule WHERE date LIKE ? ORDER BY date').all(`${year}%`);
+      res.json(rows);
+    } catch(e) { res.json([]); }
   });
 
   return router;
